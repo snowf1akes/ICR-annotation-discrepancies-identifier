@@ -42,7 +42,7 @@ from openpyxl import load_workbook
 from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # ── Severity color scale ─────────────────────────────────────────────────────
 # Graduated fills: lighter yellow → darker yellow → red
@@ -53,6 +53,8 @@ SEVERITY_FILLS = {
     4: PatternFill(start_color="FFD54F", end_color="FFD54F", fill_type="solid"),
     5: PatternFill(start_color="F4C7C3", end_color="F4C7C3", fill_type="solid"),
 }
+# Outlier fill: purple for annotators with unique tags
+OUTLIER_FILL = PatternFill(start_color="E8DAEF", end_color="E8DAEF", fill_type="solid")
 SEVERITY_LABELS = {
     1: "Low (2 unique views)",
     2: "Moderate (3 unique views)",
@@ -122,6 +124,48 @@ def compute_severity(annotations: dict[str, frozenset]) -> int:
 def get_severity_fill(severity: int) -> PatternFill:
     """Return the PatternFill for a given severity level."""
     return SEVERITY_FILLS.get(min(severity, 5), SEVERITY_FILLS[5])
+
+
+def find_outlier_annotators(annotations: dict[str, frozenset]) -> set[str]:
+    """
+    Identify annotators whose cells contain unique/outlier tags.
+
+    An annotator is an outlier if:
+      - They tagged a label that NO other annotator used, OR
+      - They are missing a label that ALL other annotators used, OR
+      - They left it empty while others labeled (or vice versa, sole labeler)
+
+    Returns a set of annotator names that should get purple highlighting.
+    """
+    names = list(annotations.keys())
+    n = len(names)
+    if n < 2:
+        return set()
+
+    outliers = set()
+
+    for name in names:
+        my_labels = annotations[name]
+        others = [annotations[other] for other in names if other != name]
+
+        # Labels only this annotator has (no one else tagged it)
+        all_other_labels = frozenset().union(*others) if others else frozenset()
+        unique_to_me = my_labels - all_other_labels
+
+        # Labels every other annotator has but this one doesn't
+        common_in_others = frozenset.intersection(*others) if others else frozenset()
+        missing_from_me = common_in_others - my_labels
+
+        # Sole empty: everyone else labeled but this person didn't
+        sole_empty = len(my_labels) == 0 and all(len(o) > 0 for o in others)
+
+        # Sole labeler: this person labeled but no one else did
+        sole_labeler = len(my_labels) > 0 and all(len(o) == 0 for o in others)
+
+        if unique_to_me or missing_from_me or sole_empty or sole_labeler:
+            outliers.add(name)
+
+    return outliers
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -251,11 +295,13 @@ def scan_discrepancies(ws, header_row, utterance_col, annotator_cols, annotator_
             agreement_rows += 1
         else:
             severity = compute_severity(annotations)
+            outliers = find_outlier_annotators(annotations)
             discrepancies.append({
                 "row": row_idx,
                 "utterance": str(utt_text or "")[:80],
                 "annotations": annotations,
                 "severity": severity,
+                "outliers": outliers,
             })
 
     return discrepancies, total_rows, agreement_rows
@@ -278,12 +324,20 @@ def create_highlighted_workbook(input_path, output_path, sheet_name, header_row,
 
     # ── 1. Highlight source sheet rows ───────────────────────────────────────
     for disc in discrepancies:
-        fill = get_severity_fill(disc["severity"])
+        row_severity_fill = get_severity_fill(disc["severity"])
         row_idx = disc["row"]
+        outliers = disc["outliers"]
+
         if utterance_col:
-            ws.cell(row=row_idx, column=utterance_col).fill = fill
-        for col in annotator_cols:
-            ws.cell(row=row_idx, column=col).fill = fill
+            ws.cell(row=row_idx, column=utterance_col).fill = row_severity_fill
+
+        # Apply severity fill to all annotator cells, then override with
+        # purple for outlier annotators
+        for col, name in zip(annotator_cols, annotator_names):
+            if name in outliers:
+                ws.cell(row=row_idx, column=col).fill = OUTLIER_FILL
+            else:
+                ws.cell(row=row_idx, column=col).fill = row_severity_fill
 
     # ── 2. Build the report sheet ────────────────────────────────────────────
     report_name = "Discrepancy Report"
@@ -320,6 +374,15 @@ def create_highlighted_workbook(input_path, output_path, sheet_name, header_row,
             rpt.cell(row=row_off, column=ci).border = THIN_BORDER
         row_off += 1
 
+    # Purple outlier legend entry
+    outlier_cell_count = sum(len(d["outliers"]) for d in discrepancies)
+    rpt.cell(row=row_off, column=1, value="").fill = OUTLIER_FILL
+    rpt.cell(row=row_off, column=2, value="Outlier — annotator has unique tag(s)")
+    rpt.cell(row=row_off, column=3, value=f"{outlier_cell_count} cells")
+    for ci in range(1, 4):
+        rpt.cell(row=row_off, column=ci).border = THIN_BORDER
+    row_off += 1
+
     # Detail table
     table_start = row_off + 2
     rpt.cell(row=table_start, column=1, value="Detailed Discrepancies").font = Font(bold=True, size=12)
@@ -334,7 +397,8 @@ def create_highlighted_workbook(input_path, output_path, sheet_name, header_row,
     for di, disc in enumerate(discrepancies):
         r = table_start + 2 + di
         sev = disc["severity"]
-        fill = get_severity_fill(sev)
+        row_fill = get_severity_fill(sev)
+        outliers = disc["outliers"]
 
         rpt.cell(row=r, column=1, value=disc["row"])
         rpt.cell(row=r, column=2, value=disc["utterance"])
@@ -345,9 +409,13 @@ def create_highlighted_workbook(input_path, output_path, sheet_name, header_row,
             cell.value = labels_to_str(disc["annotations"].get(name, frozenset()))
             cell.alignment = Alignment(wrap_text=True)
 
+        # Base severity fill on all cells, then override outlier annotator cells
         for ci in range(1, len(headers) + 1):
-            rpt.cell(row=r, column=ci).fill = fill
+            rpt.cell(row=r, column=ci).fill = row_fill
             rpt.cell(row=r, column=ci).border = THIN_BORDER
+        for ai, name in enumerate(annotator_names):
+            if name in outliers:
+                rpt.cell(row=r, column=4 + ai).fill = OUTLIER_FILL
 
     # Column widths
     rpt.column_dimensions["A"].width = 10
